@@ -1,97 +1,110 @@
 """uma-translator 진입점 — 모듈 조립 및 실행."""
 from __future__ import annotations
+
 import logging
 import sys
 import threading
 from pathlib import Path
-import yaml
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.FileHandler("data/translator.log", encoding="utf-8"),
-        logging.StreamHandler(sys.stdout),
-    ],
-)
+import keyboard
+import yaml
+from PyQt6.QtWidgets import QApplication
+
 logger = logging.getLogger(__name__)
 
 
-def load_config(path: str = "config.yaml") -> dict:
+def _setup_logging() -> None:
+    Path("data").mkdir(exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.FileHandler("data/translator.log", encoding="utf-8"),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+
+
+def _load_config(path: str = "config.yaml") -> dict:
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
-def main() -> None:
-    cfg = load_config()
+def _pipeline(capture, ocr, translator, overlay) -> None:
+    """F2 단축키 콜백 — 캡처 → OCR → 번역 → 오버레이."""
+    logger.info("단축키 감지 — 캡처 시작")
 
-    # ── 모듈 초기화 ──────────────────────────────
-    from core.cache import TranslationCache
-    from core.capture import ScreenCapture, CaptureError
+    # 1. 캡처
+    try:
+        image = capture.capture_window("ウマ娘")
+        if image is None:
+            logger.warning("DMM 창 미발견 → 전체 화면 캡처")
+            image = capture.capture_fullscreen()
+    except Exception as e:
+        logger.error("캡처 실패: %s", e)
+        return
+
+    # 2. OCR
+    try:
+        text = ocr.extract_text(image)
+        if not text:
+            logger.info("OCR 결과 없음 — 건너뜀")
+            return
+    except Exception as e:
+        logger.error("OCR 실패: %s", e)
+        return
+
+    # 3. 번역
+    try:
+        result = translator.translate(text)
+    except Exception as e:
+        logger.error("번역 실패: %s", e)
+        overlay.show_translation(f"[번역 오류] {e}")
+        return
+
+    # 4. 오버레이 표시
+    display = f"[원문] {result.original}\n{result.translated}"
+    if result.cached:
+        display += "\n(캐시)"
+    overlay.show_translation(display)
+
+    used, limit = translator.get_usage()
+    logger.info("DeepL 사용량: %d / %d자 (%.1f%%)", used, limit, used / limit * 100)
+
+
+def main() -> None:
+    _setup_logging()
+    cfg = _load_config()
+
+    from core.capture import ScreenCapture
     from core.ocr import OCREngine
     from core.translator import Translator
-    from core.hotkey import HotkeyManager
     from ui.overlay import OverlayWindow
 
-    cache = TranslationCache("data/cache.db")
+    # 모듈 초기화
     capture = ScreenCapture()
     ocr = OCREngine(device=cfg["ocr"]["device"])
-    translator = Translator(
-        api_key=cfg["deepl"]["api_key"],
-        monthly_limit=cfg["deepl"]["monthly_limit"],
-        cache=cache,
-    )
+    translator = Translator(monthly_limit=cfg["deepl"]["monthly_limit"])
+
+    # PyQt6 앱 및 오버레이 (메인 스레드에서 생성)
+    app = QApplication(sys.argv)
     overlay = OverlayWindow(cfg["overlay"])
-    hotkey_mgr = HotkeyManager()
 
-    # ── 오버레이 스레드 시작 ──────────────────────
-    overlay_thread = threading.Thread(target=overlay.run, daemon=True)
-    overlay_thread.start()
+    # F2 단축키 — 별도 스레드에서 파이프라인 실행 (Qt 블로킹 방지)
+    hotkey = cfg["hotkey"]["capture"]
+    keyboard.add_hotkey(
+        hotkey,
+        lambda: threading.Thread(
+            target=_pipeline, args=(capture, ocr, translator, overlay), daemon=True
+        ).start(),
+    )
 
-    # ── 캡처→OCR→번역 파이프라인 ─────────────────
-    def on_capture_hotkey() -> None:
-        logger.info("단축키 감지 — 캡처 시작")
-        try:
-            # 1. 캡처 (DMM 창 우선, 없으면 전체 화면)
-            try:
-                image = capture.capture_window("ウマ娘")
-            except CaptureError:
-                logger.warning("DMM 창 미발견 → 전체 화면 캡처")
-                image = capture.capture_fullscreen()
+    logger.info("준비 완료. %s 를 눌러 번역 시작. Ctrl+C 로 종료.", hotkey)
 
-            # 2. OCR
-            text = ocr.extract_text(image)
-            if not text:
-                logger.info("OCR 결과 없음 — 건너뜀")
-                return
-
-            # 3. 번역
-            result = translator.translate(text)
-
-            # 4. 오버레이 표시
-            overlay.show(result.original, result.translated, result.cached)
-
-            used, limit = translator.get_usage()
-            logger.info(f"DeepL 사용량: {used:,}/{limit:,}자 ({used/limit*100:.1f}%)")
-
-        except Exception as e:
-            logger.error(f"파이프라인 오류: {e}", exc_info=True)
-            overlay.show("[오류]", str(e), False)
-
-    # ── 단축키 등록 ──────────────────────────────
-    hotkey_key = cfg["hotkey"]["capture"]
-    hotkey_mgr.register(hotkey_key, on_capture_hotkey)
-    hotkey_mgr.start()
-
-    logger.info(f"준비 완료. {hotkey_key} 를 눌러 번역 시작. Ctrl+C 로 종료.")
     try:
-        import keyboard
-        keyboard.wait()   # 메인 스레드 블로킹
+        sys.exit(app.exec())
     except KeyboardInterrupt:
         logger.info("종료 요청")
-    finally:
-        hotkey_mgr.stop()
-        cache.close()
 
 
 if __name__ == "__main__":

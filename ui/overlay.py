@@ -1,78 +1,124 @@
-"""번역 오버레이 창 — tkinter 기반."""
+"""번역 오버레이 창 — PyQt6 기반, 항상 최상단 반투명 창."""
 from __future__ import annotations
-import logging, threading
-import tkinter as tk
-from tkinter import font as tkfont
+
+import logging
+
+from PyQt6.QtCore import Qt, QPoint, pyqtSignal, QObject
+from PyQt6.QtGui import QColor, QFont, QKeyEvent
+from PyQt6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 logger = logging.getLogger(__name__)
-_POS = {
-    "top-right":    lambda sw, sh, ww, wh: (sw - ww - 20, 20),
-    "top-left":     lambda sw, sh, ww, wh: (20, 20),
-    "bottom-right": lambda sw, sh, ww, wh: (sw - ww - 20, sh - wh - 60),
-    "bottom-left":  lambda sw, sh, ww, wh: (20, sh - wh - 60),
-}
 
-class OverlayWindow:
+
+class _Signals(QObject):
+    update_text = pyqtSignal(str)
+
+
+class OverlayWindow(QWidget):
     def __init__(self, config: dict) -> None:
-        self._cfg = config
-        self._root: tk.Tk | None = None
-        self._ready = threading.Event()
+        app = QApplication.instance() or QApplication([])
+        super().__init__()
 
-    def run(self) -> None:
-        self._root = root = tk.Tk()
-        root.title("UmaTranslator")
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.attributes("-alpha", self._cfg.get("alpha", 0.85))
-        root.configure(bg="#1a1a2e")
-        root.bind("<ButtonPress-1>", lambda e: setattr(self, '_dx', e.x) or setattr(self, '_dy', e.y))
-        root.bind("<B1-Motion>", lambda e: root.geometry(
-            f"+{root.winfo_x()+e.x-self._dx}+{root.winfo_y()+e.y-self._dy}"))
+        self._config = config
+        self._drag_pos: QPoint | None = None
+        self._signals = _Signals()
+        self._signals.update_text.connect(self._set_text)
 
-        frame = tk.Frame(root, bg="#1a1a2e", padx=12, pady=10)
-        frame.pack(fill=tk.BOTH, expand=True)
-        fs = self._cfg.get("font_size", 14)
-        wrap = self._cfg.get("max_width", 580)
+        self._build_ui()
 
-        self._lbl_orig = tk.Label(frame, text="", bg="#1a1a2e", fg="#888888",
-            font=tkfont.Font(family="Malgun Gothic", size=fs-2, slant="italic"),
-            wraplength=wrap, justify=tk.LEFT, anchor="w")
-        self._lbl_orig.pack(fill=tk.X)
+    def _build_ui(self) -> None:
+        alpha = int(self._config.get("alpha", 0.85) * 255)
+        font_size = self._config.get("font_size", 14)
+        max_width = self._config.get("max_width", 600)
 
-        self._lbl_trans = tk.Label(frame, text="", bg="#1a1a2e", fg="#e0e0ff",
-            font=tkfont.Font(family="Malgun Gothic", size=fs, weight="bold"),
-            wraplength=wrap, justify=tk.LEFT, anchor="w")
-        self._lbl_trans.pack(fill=tk.X, pady=(4, 0))
+        # 창 플래그: 프레임 없음 + 항상 최상단 + 작업표시줄 제외
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
-        self._lbl_badge = tk.Label(frame, text="", bg="#1a1a2e", fg="#4caf50",
-            font=tkfont.Font(family="Malgun Gothic", size=fs-3), anchor="e")
-        self._lbl_badge.pack(fill=tk.X)
+        # 배경 패널
+        self._panel = QWidget(self)
+        self._panel.setObjectName("panel")
+        self._panel.setStyleSheet(
+            f"QWidget#panel {{"
+            f"  background-color: rgba(0, 0, 0, {alpha});"
+            f"  border-radius: 8px;"
+            f"}}"
+        )
 
-        tk.Button(frame, text="✕", bg="#1a1a2e", fg="#666",
-                  relief=tk.FLAT, cursor="hand2", command=self.hide
-                  ).place(relx=1.0, rely=0.0, anchor="ne")
+        # 번역 텍스트 레이블
+        self._label = QLabel("", self._panel)
+        self._label.setWordWrap(True)
+        self._label.setMaximumWidth(max_width)
+        self._label.setFont(QFont("Malgun Gothic", font_size))
+        self._label.setStyleSheet("color: white; padding: 12px;")
+        self._label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
 
-        root.withdraw()
-        self._ready.set()
-        root.mainloop()
+        layout = QVBoxLayout(self._panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._label)
 
-    def show(self, original: str, translated: str, cached: bool) -> None:
-        self._ready.wait(timeout=5.0)
-        if not self._root:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self._panel)
+
+        self.adjustSize()
+        self._move_to_default()
+        self.hide()
+
+    def _move_to_default(self) -> None:
+        """config.position 값에 따라 초기 위치 설정."""
+        screen = QApplication.primaryScreen()
+        if not screen:
             return
-        def _up():
-            self._lbl_orig.config(text=f"[원문] {original}")
-            self._lbl_trans.config(text=translated)
-            self._lbl_badge.config(text="📦 캐시" if cached else "🌐 DeepL")
-            self._root.update_idletasks()
-            ww, wh = self._root.winfo_reqwidth(), self._root.winfo_reqheight()
-            sw, sh = self._root.winfo_screenwidth(), self._root.winfo_screenheight()
-            fn = _POS.get(self._cfg.get("position", "top-right"), _POS["top-right"])
-            x, y = fn(sw, sh, ww, wh)
-            self._root.geometry(f"+{x}+{y}")
-            self._root.deiconify()
-        self._root.after(0, _up)
+        sg = screen.availableGeometry()
+        pos = self._config.get("position", "top-right")
+        margin = 20
+        w, h = self.width() or 300, self.height() or 80
 
-    def hide(self) -> None:
-        if self._root:
-            self._root.after(0, self._root.withdraw)
+        positions = {
+            "top-right":    (sg.right() - w - margin, sg.top() + margin),
+            "top-left":     (sg.left() + margin, sg.top() + margin),
+            "bottom-right": (sg.right() - w - margin, sg.bottom() - h - margin),
+            "bottom-left":  (sg.left() + margin, sg.bottom() - h - margin),
+        }
+        x, y = positions.get(pos, positions["top-right"])
+        self.move(x, y)
+
+    # ── 공개 API ──────────────────────────────────────────
+
+    def show_translation(self, text: str) -> None:
+        """스레드 안전. 번역 텍스트를 업데이트하고 창을 표시."""
+        self._signals.update_text.emit(text)
+
+    def _set_text(self, text: str) -> None:
+        self._label.setText(text)
+        self._label.adjustSize()
+        self._panel.adjustSize()
+        self.adjustSize()
+        self.show()
+        self.raise_()
+
+    # ── 드래그 이동 ───────────────────────────────────────
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos and event.buttons() == Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+
+    # ── 단축키 ────────────────────────────────────────────
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+        else:
+            super().keyPressEvent(event)
