@@ -1,0 +1,20 @@
+# 민감 정보 / 설정
+config.yaml
+
+# DB / 로그
+data/cache.db
+data/translator.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.env
+
+# IDE
+.vscode/
+.idea/

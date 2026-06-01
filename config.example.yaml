@@ -1,0 +1,15 @@
+deepl:
+  api_key: "YOUR_DEEPL_FREE_API_KEY"   # :fx 로 끝나는 키를 입력하세요
+  monthly_limit: 500000
+
+hotkey:
+  capture: "F2"
+
+overlay:
+  alpha: 0.85
+  font_size: 14
+  max_width: 600
+  position: "top-right"
+
+ocr:
+  device: "cpu"   # GPU가 있으면 "cuda"로 변경
